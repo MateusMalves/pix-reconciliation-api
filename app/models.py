@@ -1,0 +1,84 @@
+from __future__ import annotations
+
+import enum
+from datetime import UTC, date, datetime
+
+from sqlalchemy import Date, DateTime, Enum, ForeignKey, Integer, String, Text
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from app.database import Base
+
+
+def utcnow() -> datetime:
+    return datetime.now(UTC)
+
+
+class ChargeStatus(enum.StrEnum):
+    PENDING = "pending"
+    PAID = "paid"
+    DIVERGENT = "divergent"
+    CANCELLED = "cancelled"
+
+
+class PaymentStatus(enum.StrEnum):
+    MATCHED = "matched"
+    DIVERGENT = "divergent"
+    UNMATCHED = "unmatched"
+    DUPLICATE = "duplicate"
+
+
+class Charge(Base):
+    """An expected charge (what we expect to receive via Pix)."""
+
+    __tablename__ = "charges"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    # Business identifier, analogous to a Pix txid. Unique by design.
+    external_id: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    payer_reference: Mapped[str] = mapped_column(String(120), index=True)
+    # Money is stored as integer cents everywhere. Never float.
+    amount_cents: Mapped[int] = mapped_column(Integer)
+    due_date: Mapped[date] = mapped_column(Date)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    status: Mapped[ChargeStatus] = mapped_column(
+        Enum(ChargeStatus), default=ChargeStatus.PENDING, index=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow
+    )
+
+    payments: Mapped[list[Payment]] = relationship(back_populates="charge")
+
+
+class Payment(Base):
+    """A received Pix payment, ingested through the (simulated) API."""
+
+    __tablename__ = "payments"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    # Pix end-to-end identifier. Unique: the same Pix cannot be ingested twice
+    # under a different idempotency key either.
+    end_to_end_id: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    # External id of the charge the payer referenced (txid-like), if any.
+    charge_external_id: Mapped[str | None] = mapped_column(
+        String(64), nullable=True, index=True
+    )
+    payer_reference: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    amount_cents: Mapped[int] = mapped_column(Integer)
+    paid_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    status: Mapped[PaymentStatus] = mapped_column(
+        Enum(PaymentStatus), default=PaymentStatus.UNMATCHED, index=True
+    )
+    divergence_cents: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Idempotency: replaying the same key + same payload returns the original
+    # payment; the same key with a different payload is a 409 conflict.
+    idempotency_key: Mapped[str] = mapped_column(String(128), unique=True, index=True)
+    request_fingerprint: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow
+    )
+
+    charge_id: Mapped[int | None] = mapped_column(
+        ForeignKey("charges.id"), nullable=True, index=True
+    )
+    charge: Mapped[Charge | None] = relationship(back_populates="payments")
