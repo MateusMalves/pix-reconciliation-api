@@ -30,6 +30,8 @@ _EXTRA_FIELDS = (
     "examined_unmatched",
     "newly_matched",
     "newly_divergent",
+    "newly_duplicate",
+    "newly_ambiguous",
     "still_unmatched",
     "method",
     "path",

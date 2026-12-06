@@ -66,6 +66,8 @@ def test_reconciliation_run_matches_payment_created_before_charge(client):
         "examined_unmatched": 1,
         "newly_matched": 1,
         "newly_divergent": 0,
+        "newly_duplicate": 0,
+        "newly_ambiguous": 0,
         "still_unmatched": 0,
     }
     assert client.get("/charges/late-charge").json()["status"] == "paid"

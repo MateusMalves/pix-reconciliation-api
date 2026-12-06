@@ -4,6 +4,7 @@ import enum
 from datetime import UTC, date, datetime
 
 from sqlalchemy import (
+    JSON,
     CheckConstraint,
     Date,
     DateTime,
@@ -12,6 +13,7 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    event,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -106,3 +108,38 @@ class Payment(Base):
         ForeignKey("charges.id", ondelete="RESTRICT"), nullable=True, index=True
     )
     charge: Mapped[Charge | None] = relationship(back_populates="payments")
+
+
+class AuditEvent(Base):
+    """Append-only audit trail. Rows are never updated or deleted by the
+    application (mapper events below enforce it); corrections are new
+    events, so history survives later state changes."""
+
+    __tablename__ = "audit_events"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    entity_type: Mapped[str] = mapped_column(String(32), index=True)
+    entity_id: Mapped[int] = mapped_column(Integer, index=True)
+    event_type: Mapped[str] = mapped_column(String(64), index=True)
+    previous_state: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    new_state: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # Where the operation came from: api, reconciliation_run, manual, seed.
+    origin: Mapped[str] = mapped_column(String(32), default="api")
+    correlation_id: Mapped[str | None] = mapped_column(
+        String(64), nullable=True, index=True
+    )
+    # Structured context; never secrets, API keys or payer payloads.
+    details: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, index=True
+    )
+
+
+@event.listens_for(AuditEvent, "before_update")
+def _audit_immutable_update(_mapper, _connection, _target):
+    raise ValueError("audit events are immutable")
+
+
+@event.listens_for(AuditEvent, "before_delete")
+def _audit_immutable_delete(_mapper, _connection, _target):
+    raise ValueError("audit events are immutable")

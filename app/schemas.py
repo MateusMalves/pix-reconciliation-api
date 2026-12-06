@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 from datetime import UTC, date, datetime
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -144,4 +145,39 @@ class ReconciliationRunResult(BaseModel):
     examined_unmatched: int
     newly_matched: int
     newly_divergent: int
+    newly_duplicate: int = 0
+    newly_ambiguous: int = 0
     still_unmatched: int
+
+
+class AuditEventOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    entity_type: str
+    entity_id: int
+    event_type: str
+    previous_state: str | None
+    new_state: str | None
+    origin: str
+    correlation_id: str | None
+    details: dict
+    created_at: datetime
+
+    _created_utc = field_validator("created_at", mode="after")(
+        classmethod(lambda cls, v: _as_utc(v))
+    )
+
+
+class ManualResolutionIn(BaseModel):
+    action: Literal["assign", "accept_divergence", "reject"]
+    charge_external_id: str | None = Field(default=None, max_length=64)
+    justification: str = Field(min_length=3, max_length=500)
+
+    @field_validator("justification")
+    @classmethod
+    def strip_justification(cls, value: str) -> str:
+        value = value.strip()
+        if len(value) < 3:
+            raise ValueError("justification is required")
+        return value

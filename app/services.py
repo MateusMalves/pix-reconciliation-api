@@ -15,11 +15,17 @@ Matching is deliberately deterministic and explainable:
                          contradicts it.
 2. A payment referencing an already-paid charge -> duplicate. The charge is
    left untouched; the money needs a refund workflow, out of scope here.
-3. A payment with no reference, or referencing an unknown charge ->
-   unmatched at ingestion. A later reconciliation run first retries the
-   external id (the charge may have been created later); failing that, it
-   may fall back to payer_reference + amount_cents, but only when exactly
-   one open candidate exists. Ambiguity stays unmatched for human review.
+3. A payment with no reference, or referencing a charge that does not
+   exist, is unmatched at ingestion. A later reconciliation run first
+   retries the external id (the charge may have been created later).
+   The payer_reference + amount_cents fallback is allowed ONLY when the
+   referenced charge does not exist (or no reference was given): if the
+   referenced charge exists but is already paid or cancelled, the
+   payment is duplicate/divergent against THAT charge and must never be
+   redirected to a different charge that happens to share payer+amount.
+   Fallback with exactly one open candidate reconciles; multiple
+   candidates are marked ambiguous (status_reason="ambiguous_match");
+   none stays unmatched.
 
 Concurrent settlement: charge rows are locked with SELECT ... FOR UPDATE
 on PostgreSQL, and every charge status transition is an atomic conditional
@@ -38,13 +44,14 @@ from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app import audit
 from app.errors import ApiError
 from app.models import Charge, ChargeStatus, Payment, PaymentStatus
 from app.observability import logger
 from app.schemas import ChargeCreate, PaymentCreate
 
 
-def create_charge(db: Session, payload: ChargeCreate) -> Charge:
+def create_charge(db: Session, payload: ChargeCreate, origin: str = "api") -> Charge:
     existing = db.scalar(
         select(Charge).where(Charge.external_id == payload.external_id)
     )
@@ -57,6 +64,16 @@ def create_charge(db: Session, payload: ChargeCreate) -> Charge:
     charge = Charge(**payload.model_dump())
     db.add(charge)
     try:
+        db.flush()
+        audit.record(
+            db,
+            entity_type="charge",
+            entity_id=charge.id,
+            event_type="charge_created",
+            new_state=charge.status.value,
+            origin=origin,
+            details={"external_id": charge.external_id},
+        )
         db.commit()
     except IntegrityError:
         # Concurrent create with the same external_id: the unique
@@ -123,8 +140,13 @@ def _transition_charge(db: Session, charge: Charge, new_status: ChargeStatus) ->
     return False
 
 
-def _apply_match(db: Session, payment: Payment, charge: Charge) -> None:
+def _apply_match_rules(db: Session, payment: Payment, charge: Charge) -> None:
     payment.charge_id = charge.id
+    if charge.status == ChargeStatus.CANCELLED:
+        payment.status = PaymentStatus.DIVERGENT
+        payment.divergence_cents = payment.amount_cents - charge.amount_cents
+        payment.status_reason = "charge_cancelled"
+        return
     if charge.status == ChargeStatus.PAID:
         payment.status = PaymentStatus.DUPLICATE
         payment.divergence_cents = None
@@ -164,6 +186,57 @@ def _apply_match(db: Session, payment: Payment, charge: Charge) -> None:
             payment.status_reason = "already_settled"
 
 
+def _apply_match(
+    db: Session, payment: Payment, charge: Charge, origin: str = "api"
+) -> None:
+    """Apply matching rules and record the outcome in the audit trail."""
+    prev_payment_state = payment.status.value
+    prev_charge_state = charge.status.value
+    if payment.id is not None:
+        audit.record(
+            db,
+            entity_type="payment",
+            entity_id=payment.id,
+            event_type="charge_located",
+            previous_state=prev_payment_state,
+            origin=origin,
+            details={"charge_id": charge.id, "external_id": charge.external_id},
+        )
+    _apply_match_rules(db, payment, charge)
+    if payment.id is None:
+        return
+    outcome_event = {
+        PaymentStatus.MATCHED: "payment_reconciled",
+        PaymentStatus.DIVERGENT: "divergence_identified",
+        PaymentStatus.DUPLICATE: "duplicate_payment",
+    }.get(payment.status, "state_changed")
+    audit.record(
+        db,
+        entity_type="payment",
+        entity_id=payment.id,
+        event_type=outcome_event,
+        previous_state=prev_payment_state,
+        new_state=payment.status.value,
+        origin=origin,
+        details={
+            "charge_id": charge.id,
+            "status_reason": payment.status_reason,
+            "divergence_cents": payment.divergence_cents,
+        },
+    )
+    if charge.status.value != prev_charge_state:
+        audit.record(
+            db,
+            entity_type="charge",
+            entity_id=charge.id,
+            event_type="state_changed",
+            previous_state=prev_charge_state,
+            new_state=charge.status.value,
+            origin=origin,
+            details={"payment_id": payment.id},
+        )
+
+
 def _resolve_existing_payment(
     db: Session, payload: PaymentCreate, idempotency_key: str, fingerprint: str
 ) -> tuple[Payment, bool] | None:
@@ -197,8 +270,24 @@ def _resolve_existing_payment(
     return None
 
 
+def _record_replay(db: Session, payment: Payment, origin: str) -> None:
+    audit.record(
+        db,
+        entity_type="payment",
+        entity_id=payment.id,
+        event_type="idempotency_replay",
+        previous_state=payment.status.value,
+        new_state=payment.status.value,
+        origin=origin,
+    )
+    db.commit()
+
+
 def ingest_payment(
-    db: Session, payload: PaymentCreate, idempotency_key: str
+    db: Session,
+    payload: PaymentCreate,
+    idempotency_key: str,
+    origin: str = "api",
 ) -> tuple[Payment, bool]:
     """Ingest a payment. Returns (payment, created).
 
@@ -224,6 +313,7 @@ def ingest_payment(
 
     existing = _resolve_existing_payment(db, payload, idempotency_key, fingerprint)
     if existing is not None:
+        _record_replay(db, existing[0], origin)
         return existing
 
     payment = Payment(
@@ -232,12 +322,24 @@ def ingest_payment(
         request_fingerprint=fingerprint,
         status=PaymentStatus.UNMATCHED,
     )
-    if payload.charge_external_id:
-        charge = _get_charge_for_update(db, external_id=payload.charge_external_id)
-        if charge is not None and charge.status != ChargeStatus.CANCELLED:
-            _apply_match(db, payment, charge)
     db.add(payment)
     try:
+        db.flush()
+        audit.record(
+            db,
+            entity_type="payment",
+            entity_id=payment.id,
+            event_type="payment_received",
+            new_state=payment.status.value,
+            origin=origin,
+            details={"end_to_end_id": payment.end_to_end_id},
+        )
+        if payload.charge_external_id:
+            charge = _get_charge_for_update(db, external_id=payload.charge_external_id)
+            if charge is not None:
+                # Existing reference (open, paid or cancelled) always
+                # binds the payment to that charge; fallback never applies.
+                _apply_match(db, payment, charge, origin=origin)
         db.commit()
     except IntegrityError:
         # Lost a concurrent-insert race (or hit some other constraint).
@@ -248,6 +350,7 @@ def ingest_payment(
         if existing is None:
             # Not an idempotency/end_to_end_id collision; don't mask it.
             raise
+        _record_replay(db, existing[0], origin)
         return existing
     db.refresh(payment)
     logger.info(
@@ -262,15 +365,21 @@ def ingest_payment(
     return payment, True
 
 
-def run_reconciliation(db: Session) -> dict[str, int]:
+def run_reconciliation(
+    db: Session, origin: str = "reconciliation_run"
+) -> dict[str, int]:
     """Try to settle unmatched payments against charges created later.
 
-    Order per payment: (1) the referenced charge_external_id, if it now
-    exists and is open; (2) fallback by payer_reference + amount_cents,
-    only when exactly one open candidate exists. Ambiguity (or no
-    candidate) stays unmatched for human review instead of guessing.
-    The whole run is one transaction: either every match in the run is
-    committed or none is.
+    Per payment, in order:
+    1. Referenced charge exists -> bind to it whatever its status
+       (open: match/diverge; paid: duplicate; cancelled: divergent).
+       The fallback must NEVER redirect such a payment elsewhere.
+    2. Reference absent/nonexistent -> fallback by
+       payer_reference + amount_cents over open charges: exactly one
+       candidate reconciles, multiple are marked ambiguous, none stays
+       unmatched.
+    The whole run is one transaction: either every change in the run
+    is committed or none is.
     """
     unmatched = list(
         db.scalars(
@@ -283,18 +392,22 @@ def run_reconciliation(db: Session) -> dict[str, int]:
         "examined_unmatched": len(unmatched),
         "newly_matched": 0,
         "newly_divergent": 0,
+        "newly_duplicate": 0,
+        "newly_ambiguous": 0,
         "still_unmatched": 0,
     }
     try:
         for payment in unmatched:
             charge: Charge | None = None
+            referenced_exists = False
             if payment.charge_external_id:
                 candidate = _get_charge_for_update(
                     db, external_id=payment.charge_external_id
                 )
-                if candidate is not None and candidate.status in _OPEN_CHARGE_STATUSES:
+                if candidate is not None:
+                    referenced_exists = True
                     charge = candidate
-            if charge is None and payment.payer_reference:
+            if charge is None and not referenced_exists and payment.payer_reference:
                 candidates = list(
                     db.scalars(
                         select(Charge)
@@ -309,14 +422,33 @@ def run_reconciliation(db: Session) -> dict[str, int]:
                 )
                 if len(candidates) == 1:
                     charge = _get_charge_for_update(db, id=candidates[0].id)
+                elif len(candidates) > 1:
+                    payment.status_reason = "ambiguous_match"
+                    audit.record(
+                        db,
+                        entity_type="payment",
+                        entity_id=payment.id,
+                        event_type="divergence_identified",
+                        previous_state=payment.status.value,
+                        new_state=payment.status.value,
+                        origin=origin,
+                        details={"status_reason": "ambiguous_match"},
+                    )
+                    result["newly_ambiguous"] += 1
+                    result["still_unmatched"] += 1
+                    continue
             if charge is None:
+                if payment.status_reason == "ambiguous_match":
+                    payment.status_reason = None
                 result["still_unmatched"] += 1
                 continue
-            _apply_match(db, payment, charge)
+            _apply_match(db, payment, charge, origin=origin)
             if payment.status == PaymentStatus.MATCHED:
                 result["newly_matched"] += 1
             elif payment.status == PaymentStatus.DIVERGENT:
                 result["newly_divergent"] += 1
+            elif payment.status == PaymentStatus.DUPLICATE:
+                result["newly_duplicate"] += 1
             else:
                 result["still_unmatched"] += 1
         db.commit()
@@ -325,6 +457,176 @@ def run_reconciliation(db: Session) -> dict[str, int]:
         raise
     logger.info("reconciliation_run", extra=result)
     return result
+
+
+def manual_resolution(
+    db: Session,
+    payment_id: int,
+    action: str,
+    charge_external_id: str | None,
+    justification: str,
+    origin: str = "manual",
+) -> Payment:
+    """Operator intervention on an unmatched/divergent payment.
+
+    Every action requires a justification and writes audit events in the
+    same transaction as the state change.
+    """
+    payment = db.scalar(select(Payment).where(Payment.id == payment_id))
+    if payment is None:
+        raise ApiError(404, "payment_not_found", f"payment {payment_id} not found")
+    if payment.status in (PaymentStatus.MATCHED, PaymentStatus.DUPLICATE):
+        raise ApiError(
+            409,
+            "payment_not_resolvable",
+            f"payment in status '{payment.status.value}' cannot be manually resolved",
+        )
+    prev_payment_state = payment.status.value
+    try:
+        if action == "assign":
+            if not charge_external_id:
+                raise ApiError(
+                    422, "charge_required", "charge_external_id is required to assign"
+                )
+            charge = _get_charge_for_update(db, external_id=charge_external_id)
+            if charge is None:
+                raise ApiError(
+                    404, "charge_not_found", f"charge '{charge_external_id}' not found"
+                )
+            if charge.status not in _OPEN_CHARGE_STATUSES:
+                raise ApiError(
+                    409,
+                    "charge_not_open",
+                    f"charge '{charge_external_id}' is {charge.status.value}",
+                )
+            prev_charge_state = charge.status.value
+            payment.charge_id = charge.id
+            if payment.amount_cents == charge.amount_cents:
+                if not _transition_charge(db, charge, ChargeStatus.PAID):
+                    raise ApiError(409, "charge_not_open", "charge was just settled")
+                payment.status = PaymentStatus.MATCHED
+                payment.divergence_cents = 0
+                payment.status_reason = None
+            else:
+                _transition_charge(db, charge, ChargeStatus.DIVERGENT)
+                payment.status = PaymentStatus.DIVERGENT
+                payment.divergence_cents = payment.amount_cents - charge.amount_cents
+                payment.status_reason = "manual_amount_mismatch"
+            audit.record(
+                db,
+                entity_type="payment",
+                entity_id=payment.id,
+                event_type="manual_reconciliation",
+                previous_state=prev_payment_state,
+                new_state=payment.status.value,
+                origin=origin,
+                details={
+                    "charge_id": charge.id,
+                    "justification": justification,
+                    "status_reason": payment.status_reason,
+                },
+            )
+            if charge.status.value != prev_charge_state:
+                audit.record(
+                    db,
+                    entity_type="charge",
+                    entity_id=charge.id,
+                    event_type="state_changed",
+                    previous_state=prev_charge_state,
+                    new_state=charge.status.value,
+                    origin=origin,
+                    details={"payment_id": payment.id, "justification": justification},
+                )
+        elif action == "accept_divergence":
+            if payment.status != PaymentStatus.DIVERGENT or payment.charge_id is None:
+                raise ApiError(
+                    409,
+                    "no_divergence_to_accept",
+                    "only a divergent payment linked to a charge can be accepted",
+                )
+            charge = _get_charge_for_update(db, id=payment.charge_id)
+            if charge is None or charge.status not in _OPEN_CHARGE_STATUSES:
+                raise ApiError(409, "charge_not_open", "linked charge is not open")
+            prev_charge_state = charge.status.value
+            if not _transition_charge(db, charge, ChargeStatus.PAID):
+                raise ApiError(409, "charge_not_open", "charge was just settled")
+            payment.status_reason = "manual_accepted_divergence"
+            audit.record(
+                db,
+                entity_type="payment",
+                entity_id=payment.id,
+                event_type="manual_reconciliation",
+                previous_state=prev_payment_state,
+                new_state=payment.status.value,
+                origin=origin,
+                details={
+                    "charge_id": charge.id,
+                    "justification": justification,
+                    "status_reason": payment.status_reason,
+                    "divergence_cents": payment.divergence_cents,
+                },
+            )
+            audit.record(
+                db,
+                entity_type="charge",
+                entity_id=charge.id,
+                event_type="state_changed",
+                previous_state=prev_charge_state,
+                new_state=charge.status.value,
+                origin=origin,
+                details={"payment_id": payment.id, "justification": justification},
+            )
+        elif action == "reject":
+            charge = None
+            prev_charge_state = None
+            if payment.charge_id is not None:
+                charge = _get_charge_for_update(db, id=payment.charge_id)
+                if charge is not None:
+                    prev_charge_state = charge.status.value
+                    if charge.status == ChargeStatus.DIVERGENT:
+                        db.execute(
+                            update(Charge)
+                            .where(
+                                Charge.id == charge.id,
+                                Charge.status == ChargeStatus.DIVERGENT,
+                            )
+                            .values(status=ChargeStatus.PENDING)
+                            .execution_options(synchronize_session=False)
+                        )
+                        charge.status = ChargeStatus.PENDING
+            payment.charge_id = None
+            payment.status = PaymentStatus.UNMATCHED
+            payment.divergence_cents = None
+            payment.status_reason = "manual_rejected"
+            audit.record(
+                db,
+                entity_type="payment",
+                entity_id=payment.id,
+                event_type="manual_rejection",
+                previous_state=prev_payment_state,
+                new_state=payment.status.value,
+                origin=origin,
+                details={"justification": justification},
+            )
+            if charge is not None and charge.status.value != prev_charge_state:
+                audit.record(
+                    db,
+                    entity_type="charge",
+                    entity_id=charge.id,
+                    event_type="state_changed",
+                    previous_state=prev_charge_state,
+                    new_state=charge.status.value,
+                    origin=origin,
+                    details={"payment_id": payment.id, "justification": justification},
+                )
+        else:  # pragma: no cover - schema restricts the literal
+            raise ApiError(422, "invalid_action", f"unknown action '{action}'")
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    db.refresh(payment)
+    return payment
 
 
 def _totals(db: Session, model, status_enum) -> dict[str, dict[str, int]]:

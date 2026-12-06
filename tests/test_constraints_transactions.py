@@ -109,11 +109,11 @@ def test_mid_transaction_failure_rolls_back_whole_run(factory, monkeypatch):
     original = services._apply_match
     calls = {"n": 0}
 
-    def flaky(db, payment, charge):
+    def flaky(db, payment, charge, **kwargs):
         calls["n"] += 1
         if calls["n"] == 2:
             raise RuntimeError("simulated failure mid-run")
-        return original(db, payment, charge)
+        return original(db, payment, charge, **kwargs)
 
     monkeypatch.setattr(services, "_apply_match", flaky)
     with factory() as db:

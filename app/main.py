@@ -8,6 +8,7 @@ from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.api import router
+from app.config import validate_production_config
 from app.database import init_db
 from app.errors import ApiError
 from app.observability import CorrelationIdMiddleware, setup_logging
@@ -16,6 +17,7 @@ from app.security import RateLimitMiddleware
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    validate_production_config()
     init_db()
     yield
 

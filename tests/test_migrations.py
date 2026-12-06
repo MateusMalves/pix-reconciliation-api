@@ -20,7 +20,7 @@ def test_initial_migration_upgrades_fresh_sqlite(tmp_path, monkeypatch):
     command.upgrade(_config(url), "head")
     engine = create_engine(url)
     inspector = inspect(engine)
-    assert {"charges", "payments"} <= set(inspector.get_table_names())
+    assert {"charges", "payments", "audit_events"} <= set(inspector.get_table_names())
     charge_columns = {c["name"] for c in inspector.get_columns("charges")}
     payment_columns = {c["name"] for c in inspector.get_columns("payments")}
     assert {"external_id", "payer_reference", "amount_cents", "status"} <= (

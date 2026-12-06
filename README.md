@@ -46,7 +46,25 @@ Design decisions worth noticing:
 - **Reconciliation fallback**: unknown references stay `unmatched` at
   ingestion. A reconciliation run retries the external id, then falls
   back to `payer_reference + amount_cents` only when exactly one open
-  candidate exists. Ambiguity is left for human review, not guessed.
+  candidate exists. The fallback applies **only** when the referenced
+  charge does not exist (or no reference was given): a payment
+  referencing an existing paid charge is `duplicate`, and one
+  referencing a cancelled charge is `divergent`
+  (`status_reason="charge_cancelled"`) — it is never redirected to a
+  different charge sharing payer+amount. Multiple fallback candidates
+  are marked `status_reason="ambiguous_match"` for human review.
+- **Immutable audit trail**: every payment received, idempotency
+  replay, charge located, reconciliation, divergence, duplicate,
+  manual intervention and state change appends an `audit_events` row
+  (entity, event type, previous/new state, UTC timestamp, origin,
+  correlation id, JSON details without secrets). Rows are never
+  updated or deleted; query them via `GET /audit-events`.
+- **Manual divergence resolution**: `GET /reconciliation/pending` is
+  the operator queue (ambiguous/unmatched/divergent);
+  `POST /payments/{id}/manual-resolution` with `assign`,
+  `accept_divergence` or `reject` plus a mandatory justification
+  resolves it, validated against settled/cancelled charges, always
+  audited.
 - **Transactions are explicit**: payment + charge changes commit
   atomically; a reconciliation run is a single transaction (all or
   nothing); failed requests roll back.
@@ -74,25 +92,51 @@ flowchart TD
 
 ### State diagrams
 
-```mermaid
-stateDiagram-v2
-    [*] --> pending: charge created
-    pending --> paid: exact payment, payer ok
-    pending --> divergent: amount or payer mismatch
-    divergent --> paid: later exact payment
-    divergent --> divergent: another divergent payment
-    pending --> cancelled: (reserved, no endpoint yet)
-```
+Charge states:
 
 ```mermaid
 stateDiagram-v2
-    [*] --> matched: exact match
-    [*] --> divergent: amount/payer mismatch
-    [*] --> duplicate: charge already settled
-    [*] --> unmatched: unknown/no reference
-    unmatched --> matched: reconciliation run
-    unmatched --> divergent: reconciliation run
+    [*] --> pending: charge created
+    pending --> paid: exact payment, payer ok / manual assign / accepted divergence
+    pending --> divergent: amount or payer mismatch
+    divergent --> paid: later exact payment / manual resolution
+    divergent --> divergent: another divergent payment
+    divergent --> pending: manual rejection of the association
+    pending --> cancelled: (reserved, no endpoint yet)
+    divergent --> cancelled: (reserved, no endpoint yet)
 ```
+
+Payment states:
+
+```mermaid
+stateDiagram-v2
+    [*] --> matched: exact match at ingestion
+    [*] --> divergent: amount/payer mismatch, cancelled charge
+    [*] --> duplicate: referenced charge already settled
+    [*] --> unmatched: unknown/no reference
+    unmatched --> matched: reconciliation run / manual assign
+    unmatched --> divergent: run finds cancelled charge / manual assign with different amount
+    unmatched --> duplicate: run finds referenced charge settled
+    unmatched --> unmatched: ambiguous fallback (status_reason=ambiguous_match)
+    divergent --> unmatched: manual rejection
+    divergent --> divergent: manual accepted divergence (charge paid)
+```
+
+Forbidden transitions (enforced in code and, where applicable, by DB
+constraints):
+
+- `paid --> anything` and `cancelled --> anything`: terminal charge
+  states; a payment referencing them is duplicate/divergent against
+  that charge and is never redirected to another charge.
+- `matched --> anything` and `duplicate --> anything`: terminal
+  payment states; manual resolution returns 409.
+- Settling a charge twice: conditional UPDATE + row lock, loser
+  becomes `duplicate`.
+- Manual assign to a paid/cancelled charge: 409 `charge_not_open`.
+- Fallback reconciliation when the referenced charge exists: never.
+
+Operations runbook: [docs/operations.md](docs/operations.md).
+Load probe results: [docs/performance.md](docs/performance.md).
 
 ## Run with Docker Compose (PostgreSQL)
 
@@ -134,9 +178,14 @@ alembic downgrade -1                                    # reversible
 
 ## API contract
 
-Auth: when `API_KEY` is set (Compose sets a demo one), every endpoint
-except `GET /health` requires header `X-API-Key`. Unset = auth disabled
-for the local quickstart only. Every response carries
+Auth: role-scoped API keys in header `X-API-Key` —
+`API_KEY_READ` (GET endpoints), `API_KEY_INGEST` (charges, payments,
+reconciliation run), `API_KEY_ADMIN` (manual resolution, audit trail);
+admin > ingest > read, 401 missing/invalid, 403 insufficient role.
+Each key accepts a `*_PREVIOUS` twin during rotation; legacy `API_KEY`
+acts as admin (Compose sets a demo one). No keys = auth disabled for
+the local quickstart only; production validation refuses that.
+`GET /health` and `GET /ready` are public. Every response carries
 `X-Correlation-ID` (propagated from the request when valid).
 
 | Endpoint | Success | Notes |
@@ -150,6 +199,10 @@ for the local quickstart only. Every response carries
 | `POST /reconciliation/run` | 200 | one transaction, counts returned |
 | `GET /reconciliation/report` | 200 | totals, see indicators below |
 | `GET /metrics` | 200 | counts by payment/charge status |
+| `GET /reconciliation/pending` | 200 | operator queue (read) |
+| `POST /payments/{id}/manual-resolution` | 200 | admin; justification required |
+| `GET /audit-events?entity_type=&entity_id=&event_type=&correlation_id=` | 200 | admin; append-only trail |
+| `GET /ready` | 200 / 503 | readiness: database reachable |
 
 HTTP codes by scenario: 200 ok/replay, 201 created, 401 missing/invalid
 API key, 404 unknown route/charge, 405 wrong method, 409 idempotency /
@@ -243,10 +296,15 @@ statuses), so it is consistent across restarts and workers.
 
 ## Security notes
 
-API-key auth is portfolio-grade, not bank security: a single shared
-key from `API_KEY`, compared in constant time. A simple in-memory
-per-IP rate limiter (`RATE_LIMIT_PER_MINUTE`, default 600) returns
-structured 429s. Next steps for a real deployment: per-client
+API-key auth is portfolio-grade, not bank security: role-scoped keys
+from the environment only, compared in constant time, never logged.
+Store them in a secret manager / deployment env, rotate by setting the
+new key and keeping the old one as `*_PREVIOUS` until clients migrate,
+then remove the previous. The in-memory per-IP rate limiter
+(`RATE_LIMIT_PER_MINUTE`, default 600) returns structured 429s; its
+client table is capped (`RATE_LIMIT_MAX_CLIENTS`, default 10000, LRU
+eviction, expired entries purged) and the limit is per instance, not
+shared between processes. Next steps for a real deployment: per-client
 credentials/OAuth, gateway or Redis-backed rate limiting, webhook
 signature verification and PSP credential management — none of that is
 faked here, and this must not be confused with a real bank integration.
