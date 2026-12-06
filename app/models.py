@@ -16,6 +16,7 @@ from sqlalchemy import (
     event,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy.schema import DDL
 
 from app.database import Base
 
@@ -143,3 +144,47 @@ def _audit_immutable_update(_mapper, _connection, _target):
 @event.listens_for(AuditEvent, "before_delete")
 def _audit_immutable_delete(_mapper, _connection, _target):
     raise ValueError("audit events are immutable")
+
+
+# Database-level immutability: mapper events above do not fire for bulk
+# SQL (db.execute(update(AuditEvent)) / delete(...)), so triggers block
+# UPDATE/DELETE in the database itself. Migration 0003 installs the
+# same triggers for migration-managed schemas; these after_create DDL
+# listeners cover metadata create_all (SQLite local/tests, PG tests).
+event.listen(
+    AuditEvent.__table__,
+    "after_create",
+    DDL(
+        "CREATE TRIGGER audit_events_immutable_update "
+        "BEFORE UPDATE ON audit_events "
+        "BEGIN SELECT RAISE(ABORT, 'audit events are immutable'); END"
+    ).execute_if(dialect="sqlite"),
+)
+event.listen(
+    AuditEvent.__table__,
+    "after_create",
+    DDL(
+        "CREATE TRIGGER audit_events_immutable_delete "
+        "BEFORE DELETE ON audit_events "
+        "BEGIN SELECT RAISE(ABORT, 'audit events are immutable'); END"
+    ).execute_if(dialect="sqlite"),
+)
+event.listen(
+    AuditEvent.__table__,
+    "after_create",
+    DDL(
+        "CREATE OR REPLACE FUNCTION audit_events_immutable() "
+        "RETURNS trigger AS $$ BEGIN "
+        "RAISE EXCEPTION 'audit events are immutable'; END; $$ "
+        "LANGUAGE plpgsql"
+    ).execute_if(dialect="postgresql"),
+)
+event.listen(
+    AuditEvent.__table__,
+    "after_create",
+    DDL(
+        "CREATE TRIGGER audit_events_immutable "
+        "BEFORE UPDATE OR DELETE ON audit_events "
+        "FOR EACH ROW EXECUTE FUNCTION audit_events_immutable()"
+    ).execute_if(dialect="postgresql"),
+)

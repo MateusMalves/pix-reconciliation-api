@@ -138,3 +138,103 @@ def test_postgres_concurrent_same_idempotency_key_replays(pg_factory):
     assert not errors, errors
     assert len({payment_id for payment_id, _ in outcomes}) == 1
     assert sorted(created for _, created in outcomes) == [False, True]
+
+
+def test_postgres_concurrent_manual_interventions_only_one_wins(pg_factory):
+    from app.errors import ApiError
+    from app.schemas import PaymentCreate as _PC
+
+    with pg_factory() as db:
+        for external_id in ("charge-a", "charge-b"):
+            services.create_charge(
+                db,
+                ChargeCreate(
+                    external_id=external_id,
+                    payer_reference="payer-001",
+                    amount_cents=15000,
+                    due_date="2026-12-10",
+                ),
+            )
+        payment, _ = services.ingest_payment(
+            db,
+            _PC(
+                end_to_end_id="E00000000202612060009",
+                charge_external_id=None,
+                payer_reference="payer-001",
+                amount_cents=15000,
+                paid_at=datetime(2026, 12, 6, 12, 0, tzinfo=UTC),
+            ),
+            "key-manual-race",
+        )
+        payment_id = payment.id
+
+    outcomes: list[str] = []
+    errors: list[Exception] = []
+
+    def intervene(external_id: str) -> None:
+        try:
+            with pg_factory() as db:
+                try:
+                    services.manual_resolution(
+                        db, payment_id, "assign", external_id, "race test"
+                    )
+                    outcomes.append(f"won:{external_id}")
+                except ApiError as exc:
+                    db.rollback()
+                    outcomes.append(f"lost:{exc.status_code}")
+        except Exception as exc:  # noqa: BLE001 - reported via assertion
+            errors.append(exc)
+
+    threads = [
+        threading.Thread(target=intervene, args=(external_id,))
+        for external_id in ("charge-a", "charge-b")
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+
+    assert not errors, errors
+    assert sum(o.startswith("won:") for o in outcomes) == 1, outcomes
+    assert "lost:409" in outcomes, outcomes
+    with pg_factory() as db:
+        payment = db.scalar(select(Payment).where(Payment.id == payment_id))
+        assert payment.status == PaymentStatus.MATCHED
+        paid = db.scalar(
+            select(func.count())
+            .select_from(Charge)
+            .where(Charge.status == ChargeStatus.PAID)
+        )
+        assert paid == 1
+
+
+def test_postgres_audit_bulk_update_and_delete_blocked_by_trigger(pg_factory):
+    from sqlalchemy import delete, update
+    from sqlalchemy.exc import DBAPIError
+
+    from app.models import AuditEvent
+
+    with pg_factory() as db:
+        db.add(
+            AuditEvent(
+                entity_type="payment",
+                entity_id=1,
+                event_type="payment_received",
+                origin="test",
+                details={},
+            )
+        )
+        db.commit()
+
+        with pytest.raises(DBAPIError, match="audit events are immutable"):
+            db.execute(update(AuditEvent).values(event_type="tampered"))
+            db.commit()
+        db.rollback()
+
+        with pytest.raises(DBAPIError, match="audit events are immutable"):
+            db.execute(delete(AuditEvent))
+            db.commit()
+        db.rollback()
+
+        event = db.scalar(select(AuditEvent))
+        assert event.event_type == "payment_received"

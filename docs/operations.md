@@ -36,7 +36,8 @@ DATABASE_URL=postgresql+psycopg://... alembic downgrade -1 # one step back
 DATABASE_URL=postgresql+psycopg://... alembic downgrade base
 ```
 
-Downgrades drop the audit table (0002) and the initial schema (0001,
+Downgrades drop the audit immutability triggers (0003), the audit
+table (0002) and the initial schema (0001,
 including PostgreSQL ENUM types). Back up before downgrading in any
 environment with data you care about.
 

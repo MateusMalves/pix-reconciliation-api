@@ -120,6 +120,57 @@ def _get_charge_for_update(db: Session, **filters) -> Charge | None:
     return db.scalar(stmt)
 
 
+def _get_payment_for_update(db: Session, payment_id: int) -> Payment | None:
+    """SELECT a payment, locking its row where the dialect supports it.
+
+    Manual interventions lock the payment row FIRST and the charge row
+    second (consistent ordering everywhere in manual_resolution), so
+    two simultaneous interventions on the same payment serialize: the
+    loser re-reads the winner's committed state and is rejected by the
+    status check instead of overwriting the link. populate_existing
+    forces a fresh read of an already-loaded instance (SQLite has no
+    row locks, so the fresh status check is the guard there).
+    """
+    stmt = (
+        select(Payment)
+        .where(Payment.id == payment_id)
+        .execution_options(populate_existing=True)
+    )
+    if db.get_bind().dialect.name == "postgresql":
+        stmt = stmt.with_for_update()
+    return db.scalar(stmt)
+
+
+def _maybe_reset_divergent_charge(
+    db: Session, charge: Charge, exclude_payment_id: int
+) -> None:
+    """Return a divergent charge to pending only when no other
+    divergent payment remains associated with it."""
+    if charge.status != ChargeStatus.DIVERGENT:
+        return
+    remaining = db.scalar(
+        select(func.count())
+        .select_from(Payment)
+        .where(
+            Payment.charge_id == charge.id,
+            Payment.status == PaymentStatus.DIVERGENT,
+            Payment.id != exclude_payment_id,
+        )
+    )
+    if remaining:
+        return
+    result = db.execute(
+        update(Charge)
+        .where(Charge.id == charge.id, Charge.status == ChargeStatus.DIVERGENT)
+        .values(status=ChargeStatus.PENDING)
+        .execution_options(synchronize_session=False)
+    )
+    if result.rowcount == 1:
+        charge.status = ChargeStatus.PENDING
+    else:
+        db.expire(charge)
+
+
 def _transition_charge(db: Session, charge: Charge, new_status: ChargeStatus) -> bool:
     """Atomically move an open charge to ``new_status``.
 
@@ -380,14 +431,22 @@ def run_reconciliation(
        unmatched.
     The whole run is one transaction: either every change in the run
     is committed or none is.
+
+    Payments an operator explicitly rejected (status_reason=
+    "manual_rejected") are skipped: the original charge_external_id is
+    preserved for audit, but automatic reconciliation must never undo
+    the operator's decision by re-associating it. Only an explicit
+    manual "reopen" (or a manual assign) makes it eligible again.
     """
-    unmatched = list(
-        db.scalars(
-            select(Payment)
-            .where(Payment.status == PaymentStatus.UNMATCHED)
-            .order_by(Payment.id)
-        )
+    unmatched_stmt = (
+        select(Payment)
+        .where(Payment.status == PaymentStatus.UNMATCHED)
+        .order_by(Payment.id)
     )
+    if db.get_bind().dialect.name == "postgresql":
+        # Same lock ordering as manual_resolution: payment, then charge.
+        unmatched_stmt = unmatched_stmt.with_for_update()
+    unmatched = list(db.scalars(unmatched_stmt))
     result = {
         "examined_unmatched": len(unmatched),
         "newly_matched": 0,
@@ -398,6 +457,9 @@ def run_reconciliation(
     }
     try:
         for payment in unmatched:
+            if payment.status_reason == "manual_rejected":
+                result["still_unmatched"] += 1
+                continue
             charge: Charge | None = None
             referenced_exists = False
             if payment.charge_external_id:
@@ -470,9 +532,16 @@ def manual_resolution(
     """Operator intervention on an unmatched/divergent payment.
 
     Every action requires a justification and writes audit events in the
-    same transaction as the state change.
+    same transaction as the state change. The payment row is locked
+    before any charge row (consistent ordering), so simultaneous
+    interventions on the same payment serialize and only one wins.
+
+    "reject" unlinks the payment and marks it manual_rejected: the
+    original charge_external_id is preserved for audit, but automatic
+    reconciliation skips it until an operator explicitly "reopen"s it
+    (or assigns it manually).
     """
-    payment = db.scalar(select(Payment).where(Payment.id == payment_id))
+    payment = _get_payment_for_update(db, payment_id)
     if payment is None:
         raise ApiError(404, "payment_not_found", f"payment {payment_id} not found")
     if payment.status in (PaymentStatus.MATCHED, PaymentStatus.DUPLICATE):
@@ -583,20 +652,16 @@ def manual_resolution(
                 charge = _get_charge_for_update(db, id=payment.charge_id)
                 if charge is not None:
                     prev_charge_state = charge.status.value
-                    if charge.status == ChargeStatus.DIVERGENT:
-                        db.execute(
-                            update(Charge)
-                            .where(
-                                Charge.id == charge.id,
-                                Charge.status == ChargeStatus.DIVERGENT,
-                            )
-                            .values(status=ChargeStatus.PENDING)
-                            .execution_options(synchronize_session=False)
-                        )
-                        charge.status = ChargeStatus.PENDING
+                    # Only reset to pending when no other divergent
+                    # payment remains associated with this charge.
+                    _maybe_reset_divergent_charge(db, charge, payment.id)
+            rejected_charge_id = payment.charge_id
             payment.charge_id = None
             payment.status = PaymentStatus.UNMATCHED
             payment.divergence_cents = None
+            # charge_external_id is intentionally preserved for audit;
+            # run_reconciliation skips manual_rejected payments, so the
+            # rejected association is not silently recreated.
             payment.status_reason = "manual_rejected"
             audit.record(
                 db,
@@ -606,7 +671,11 @@ def manual_resolution(
                 previous_state=prev_payment_state,
                 new_state=payment.status.value,
                 origin=origin,
-                details={"justification": justification},
+                details={
+                    "justification": justification,
+                    "rejected_charge_id": rejected_charge_id,
+                    "charge_external_id": payment.charge_external_id,
+                },
             )
             if charge is not None and charge.status.value != prev_charge_state:
                 audit.record(
@@ -619,6 +688,30 @@ def manual_resolution(
                     origin=origin,
                     details={"payment_id": payment.id, "justification": justification},
                 )
+        elif action == "reopen":
+            if not (
+                payment.status == PaymentStatus.UNMATCHED
+                and payment.status_reason == "manual_rejected"
+            ):
+                raise ApiError(
+                    409,
+                    "nothing_to_reopen",
+                    "only a manually rejected payment can be reopened",
+                )
+            payment.status_reason = None
+            audit.record(
+                db,
+                entity_type="payment",
+                entity_id=payment.id,
+                event_type="manual_reopen",
+                previous_state=prev_payment_state,
+                new_state=payment.status.value,
+                origin=origin,
+                details={
+                    "justification": justification,
+                    "charge_external_id": payment.charge_external_id,
+                },
+            )
         else:  # pragma: no cover - schema restricts the literal
             raise ApiError(422, "invalid_action", f"unknown action '{action}'")
         db.commit()

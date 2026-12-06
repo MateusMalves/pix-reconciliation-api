@@ -58,13 +58,21 @@ Design decisions worth noticing:
   manual intervention and state change appends an `audit_events` row
   (entity, event type, previous/new state, UTC timestamp, origin,
   correlation id, JSON details without secrets). Rows are never
-  updated or deleted; query them via `GET /audit-events`.
+  updated or deleted: ORM guards plus database triggers (migration
+  0003; PostgreSQL and SQLite) block even bulk SQL updates/deletes.
+  Query them via `GET /audit-events`.
 - **Manual divergence resolution**: `GET /reconciliation/pending` is
   the operator queue (ambiguous/unmatched/divergent);
   `POST /payments/{id}/manual-resolution` with `assign`,
-  `accept_divergence` or `reject` plus a mandatory justification
-  resolves it, validated against settled/cancelled charges, always
-  audited.
+  `accept_divergence`, `reject` or `reopen` plus a mandatory
+  justification resolves it, validated against settled/cancelled
+  charges, always audited. A `reject` is persistent: the original
+  `charge_external_id` is kept for audit, but automatic reconciliation
+  skips `manual_rejected` payments until an operator explicitly
+  `reopen`s them (or assigns them manually). Rejecting one of several
+  divergent payments keeps the charge `divergent` while others remain.
+  Interventions lock the payment row before the charge row, so
+  simultaneous interventions on the same payment serialize.
 - **Transactions are explicit**: payment + charge changes commit
   atomically; a reconciliation run is a single transaction (all or
   nothing); failed requests roll back.
@@ -183,8 +191,11 @@ Auth: role-scoped API keys in header `X-API-Key` —
 reconciliation run), `API_KEY_ADMIN` (manual resolution, audit trail);
 admin > ingest > read, 401 missing/invalid, 403 insufficient role.
 Each key accepts a `*_PREVIOUS` twin during rotation; legacy `API_KEY`
-acts as admin (Compose sets a demo one). No keys = auth disabled for
-the local quickstart only; production validation refuses that.
+acts as admin (Compose sets a demo one). Startup rejects any credential
+value reused across roles (including `*_PREVIOUS` and legacy keys), so a
+read key can never silently carry admin privileges. No keys = auth
+disabled for the local quickstart only; production validation refuses
+that.
 `GET /health` and `GET /ready` are public. Every response carries
 `X-Correlation-ID` (propagated from the request when valid).
 

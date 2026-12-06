@@ -170,7 +170,7 @@ class AuditEventOut(BaseModel):
 
 
 class ManualResolutionIn(BaseModel):
-    action: Literal["assign", "accept_divergence", "reject"]
+    action: Literal["assign", "accept_divergence", "reject", "reopen"]
     charge_external_id: str | None = Field(default=None, max_length=64)
     justification: str = Field(min_length=3, max_length=500)
 
