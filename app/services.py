@@ -21,6 +21,7 @@ import hashlib
 import json
 
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.errors import ApiError
@@ -67,24 +68,15 @@ def _apply_match(payment: Payment, charge: Charge) -> None:
         charge.status = ChargeStatus.DIVERGENT
 
 
-def ingest_payment(
-    db: Session, payload: PaymentCreate, idempotency_key: str
-) -> tuple[Payment, bool]:
-    """Ingest a payment. Returns (payment, created).
+def _resolve_existing_payment(
+    db: Session, payload: PaymentCreate, idempotency_key: str, fingerprint: str
+) -> tuple[Payment, bool] | None:
+    """Apply the idempotency contract against already-stored payments.
 
-    Idempotency contract:
-    - same Idempotency-Key + same payload  -> original payment, created=False
-    - same Idempotency-Key + other payload -> 409 idempotency_conflict
-    - new key but known end_to_end_id      -> 409 end_to_end_id_conflict
+    Returns (payment, False) for a replay, raises ApiError(409) on a
+    key/end_to_end_id conflict, and returns None when neither identifier
+    is stored yet.
     """
-    if not idempotency_key or len(idempotency_key) > 128:
-        raise ApiError(
-            422,
-            "invalid_idempotency_key",
-            "Idempotency-Key header is required (max 128 chars)",
-        )
-    fingerprint = _fingerprint(payload)
-
     by_key = db.scalar(
         select(Payment).where(Payment.idempotency_key == idempotency_key)
     )
@@ -106,6 +98,37 @@ def ingest_payment(
             "end_to_end_id_conflict",
             f"a payment with end_to_end_id '{payload.end_to_end_id}' already exists",
         )
+    return None
+
+
+def ingest_payment(
+    db: Session, payload: PaymentCreate, idempotency_key: str
+) -> tuple[Payment, bool]:
+    """Ingest a payment. Returns (payment, created).
+
+    Idempotency contract:
+    - same Idempotency-Key + same payload  -> original payment, created=False
+    - same Idempotency-Key + other payload -> 409 idempotency_conflict
+    - new key but known end_to_end_id      -> 409 end_to_end_id_conflict
+
+    Concurrency: two simultaneous requests can both pass the lookups
+    before either inserts, so the unique constraints on idempotency_key
+    and end_to_end_id are the real arbiters. The loser gets an
+    IntegrityError on commit; it rolls back (undoing any charge status
+    change from matching), re-reads the winner's row and resolves
+    through the same contract above instead of surfacing a 500.
+    """
+    if not idempotency_key or len(idempotency_key) > 128:
+        raise ApiError(
+            422,
+            "invalid_idempotency_key",
+            "Idempotency-Key header is required (max 128 chars)",
+        )
+    fingerprint = _fingerprint(payload)
+
+    existing = _resolve_existing_payment(db, payload, idempotency_key, fingerprint)
+    if existing is not None:
+        return existing
 
     payment = Payment(
         **payload.model_dump(),
@@ -120,7 +143,18 @@ def ingest_payment(
         if charge is not None and charge.status != ChargeStatus.CANCELLED:
             _apply_match(payment, charge)
     db.add(payment)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        # Lost a concurrent-insert race (or hit some other constraint).
+        # Roll back first: the session is unusable until then, and the
+        # rollback also undoes the charge mutation from _apply_match.
+        db.rollback()
+        existing = _resolve_existing_payment(db, payload, idempotency_key, fingerprint)
+        if existing is None:
+            # Not an idempotency/end_to_end_id collision; don't mask it.
+            raise
+        return existing
     db.refresh(payment)
     return payment, True
 

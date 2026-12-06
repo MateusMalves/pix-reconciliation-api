@@ -29,7 +29,10 @@ Design decisions worth noticing:
 - **Idempotency-Key is required** on payment ingestion. Same key + same
   payload replays the original payment (HTTP 200, no new row); same key +
   different payload is a 409. The Pix `end_to_end_id` is also unique, so a
-  payment cannot be ingested twice under a fresh key either.
+  payment cannot be ingested twice under a fresh key either. Concurrent
+  duplicates are handled too: the unique constraints arbitrate the race,
+  and the losing request rolls back, re-reads the winner's row and
+  resolves as a replay or 409 instead of failing with a 500.
 - **Matching is deterministic and explainable** (see `app/services.py`):
   exact amount settles the charge; a different amount marks both payment
   and charge as divergent with the signed difference; paying an already
