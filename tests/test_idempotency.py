@@ -53,13 +53,13 @@ def test_missing_idempotency_key_is_validation_error(client):
 
 
 # --- Concurrent ingestion race -------------------------------------------
-# Two simultaneous requests can both pass the idempotency-key and
-# end_to_end_id lookups before either inserts. The unique constraints
-# then arbitrate: one commits, the other gets an IntegrityError. These
-# tests reproduce that interleaving deterministically by hiding the
-# winner's row from the loser's first two lookups (exactly what the
-# loser would see while the winner is still uncommitted), so the loser
-# proceeds to insert and really collides with the constraint.
+# Two simultaneous requests can both pass the idempotency resolution
+# before either inserts. The unique constraints then arbitrate: one
+# commits, the other gets an IntegrityError. These tests reproduce
+# that interleaving deterministically by hiding the winner's row from
+# the loser's resolution lookup (exactly what the loser would see
+# while the winner is still uncommitted), so the loser proceeds to
+# insert and really collides with the constraint.
 
 
 @pytest.fixture()
@@ -83,18 +83,36 @@ def _payload(**overrides) -> PaymentCreate:
     return PaymentCreate(**data)
 
 
-def _hide_first_lookups(monkeypatch, count=2):
-    """Make the next `count` Session.scalar calls miss, then behave."""
-    original = Session.scalar
+def _hide_first_lookups(monkeypatch, count=1):
+    """Make the next `count` Session.scalar/scalars calls miss, then behave.
+
+    The idempotency resolution is a single OR statement, so hiding one
+    lookup reproduces the PostgreSQL interleaving where the winner
+    commits after the loser's resolution snapshot but before its
+    insert: the loser proceeds, collides with the unique constraint,
+    and must replay on the post-rollback re-read. (With the previous
+    two-SELECT resolution, hiding only the first lookup reproduced
+    the winner committing *between* the key and end_to_end_id
+    lookups, which wrongly raised end_to_end_id_conflict.)
+    """
+    original_scalar = Session.scalar
+    original_scalars = Session.scalars
     calls = {"n": 0}
 
     def scalar(self, statement, *args, **kwargs):
         calls["n"] += 1
         if calls["n"] <= count:
             return None
-        return original(self, statement, *args, **kwargs)
+        return original_scalar(self, statement, *args, **kwargs)
+
+    def scalars(self, statement, *args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] <= count:
+            return iter(())
+        return original_scalars(self, statement, *args, **kwargs)
 
     monkeypatch.setattr(Session, "scalar", scalar)
+    monkeypatch.setattr(Session, "scalars", scalars)
 
 
 def _payment_count(db) -> int:
@@ -118,8 +136,8 @@ def test_concurrent_same_key_same_payload_replays_winner(session_factory, monkey
         assert created is True
         winner_id = winner.id
 
-    # Loser saw neither the key nor the end_to_end_id (winner had not
-    # committed yet), so it tries to insert and hits the constraint.
+    # Loser resolved neither identifier (winner had not committed yet),
+    # so it tries to insert and hits the constraint.
     _hide_first_lookups(monkeypatch)
     with session_factory() as loser_db:
         payment, created = services.ingest_payment(loser_db, payload, "key-001")
@@ -131,6 +149,41 @@ def test_concurrent_same_key_same_payload_replays_winner(session_factory, monkey
             select(Charge).where(Charge.external_id == "charge-001")
         )
         assert charge.status == ChargeStatus.PAID
+
+
+def test_winner_committing_mid_resolution_replays_not_e2e_conflict(
+    session_factory, monkeypatch
+):
+    """Regression for the PostgreSQL CI failure: same key AND same
+    end_to_end_id, winner commits while the loser is resolving.
+
+    The loser must replay the winner, never raise
+    end_to_end_id_conflict: the key match takes priority because both
+    identifiers belong to the same stored payment.
+    """
+    with session_factory() as setup:
+        services.create_charge(
+            setup,
+            ChargeCreate(
+                external_id="charge-001",
+                payer_reference="payer-001",
+                amount_cents=15000,
+                due_date="2026-12-10",
+            ),
+        )
+    payload = _payload(charge_external_id="charge-001", payer_reference="payer-001")
+    with session_factory() as winner_db:
+        winner, created = services.ingest_payment(winner_db, payload, "key-same")
+        assert created is True
+        winner_id = winner.id
+
+    _hide_first_lookups(monkeypatch, count=1)
+    with session_factory() as loser_db:
+        payment, created = services.ingest_payment(loser_db, payload, "key-same")
+        assert created is False
+        assert payment.id == winner_id
+        assert payment.status == PaymentStatus.MATCHED
+        assert _payment_count(loser_db) == 1
 
 
 def test_concurrent_same_key_different_payload_is_conflict(

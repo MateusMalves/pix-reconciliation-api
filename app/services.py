@@ -40,7 +40,7 @@ from __future__ import annotations
 import hashlib
 import json
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -296,10 +296,32 @@ def _resolve_existing_payment(
     Returns (payment, False) for a replay, raises ApiError(409) on a
     key/end_to_end_id conflict, and returns None when neither identifier
     is stored yet.
+
+    Both identifiers are fetched in ONE statement on purpose. With two
+    separate SELECTs under READ COMMITTED, a concurrent winner can
+    commit between the key lookup (miss) and the end_to_end_id lookup
+    (hit), and the loser would wrongly raise end_to_end_id_conflict
+    instead of replaying its own key. A single statement sees one
+    snapshot: either the winner is fully visible (and the key match
+    takes priority over the end_to_end_id match) or it is not visible
+    at all, in which case the unique constraints arbitrate at insert
+    time and the post-rollback re-read resolves the replay.
+    populate_existing forces fresh column values if the row is already
+    in the session identity map.
     """
-    by_key = db.scalar(
-        select(Payment).where(Payment.idempotency_key == idempotency_key)
+    candidates = list(
+        db.scalars(
+            select(Payment)
+            .where(
+                or_(
+                    Payment.idempotency_key == idempotency_key,
+                    Payment.end_to_end_id == payload.end_to_end_id,
+                )
+            )
+            .execution_options(populate_existing=True)
+        )
     )
+    by_key = next((p for p in candidates if p.idempotency_key == idempotency_key), None)
     if by_key is not None:
         if by_key.request_fingerprint != fingerprint:
             raise ApiError(
@@ -309,10 +331,7 @@ def _resolve_existing_payment(
             )
         return by_key, False
 
-    by_e2e = db.scalar(
-        select(Payment).where(Payment.end_to_end_id == payload.end_to_end_id)
-    )
-    if by_e2e is not None:
+    if candidates:
         raise ApiError(
             409,
             "end_to_end_id_conflict",
