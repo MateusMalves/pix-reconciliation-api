@@ -19,6 +19,8 @@ services:
   api:
     build: .
     environment:
+      # Demo-only local API key; change outside local dev.
+      API_KEY: demo-local-api-key
       DATABASE_URL: postgresql+psycopg://pix:pix-demo-password@db:5432/pix_reconciliation
     ports:
       - "8000:8000"

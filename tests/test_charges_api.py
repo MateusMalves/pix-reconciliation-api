@@ -59,7 +59,7 @@ def test_payment_validation_rejects_non_positive_amount(client):
 def test_pagination_and_status_filter(client):
     for i in range(5):
         make_charge(client, external_id=f"charge-{i:03d}", payer=f"payer-{i}")
-    make_payment(client, charge_external_id="charge-000")
+    make_payment(client, charge_external_id="charge-000", payer="payer-0")
     page = client.get("/charges", params={"limit": 2, "offset": 2}).json()
     assert page["total"] == 5
     assert len(page["items"]) == 2

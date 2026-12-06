@@ -2,10 +2,20 @@ from __future__ import annotations
 
 from collections.abc import Generator
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event
+from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 from app.config import settings
+
+
+@event.listens_for(Engine, "connect")
+def _enable_sqlite_foreign_keys(dbapi_connection, _record) -> None:
+    """SQLite ignores FK constraints unless asked per connection."""
+    if dbapi_connection.__class__.__module__.startswith("sqlite3"):
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
 
 
 class Base(DeclarativeBase):
@@ -24,21 +34,37 @@ SessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False
 
 
 def init_db(bind=engine) -> None:
-    """Create tables if missing.
+    """Prepare the schema.
 
-    Deliberate scope choice for this portfolio project: schema creation is
-    documented and idempotent via SQLAlchemy metadata instead of Alembic
-    migrations. A production evolution would introduce Alembic before the
-    first schema change on a live database.
+    PostgreSQL: run Alembic migrations to head (schema evolution is
+    migration-driven, never create_all). SQLite (local/tests without
+    Docker): metadata create_all for convenience; the same schema is
+    available via `alembic upgrade head` and verified by tests.
     """
     from app import models  # noqa: F401  (register tables)
 
-    Base.metadata.create_all(bind=bind)
+    if bind.dialect.name == "postgresql":
+        from pathlib import Path
+
+        from alembic import command
+        from alembic.config import Config
+
+        root = Path(__file__).resolve().parent.parent
+        config = Config(str(root / "alembic.ini"))
+        config.set_main_option("script_location", str(root / "migrations"))
+        config.set_main_option("sqlalchemy.url", str(bind.url).replace("%", "%%"))
+        command.upgrade(config, "head")
+    else:
+        Base.metadata.create_all(bind=bind)
 
 
 def get_db() -> Generator[Session, None, None]:
     db = SessionLocal()
     try:
         yield db
+    except Exception:
+        # A failed request never leaves a half-applied transaction behind.
+        db.rollback()
+        raise
     finally:
         db.close()

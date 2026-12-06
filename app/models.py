@@ -3,7 +3,16 @@ from __future__ import annotations
 import enum
 from datetime import UTC, date, datetime
 
-from sqlalchemy import Date, DateTime, Enum, ForeignKey, Integer, String, Text
+from sqlalchemy import (
+    CheckConstraint,
+    Date,
+    DateTime,
+    Enum,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+)
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database import Base
@@ -31,6 +40,9 @@ class Charge(Base):
     """An expected charge (what we expect to receive via Pix)."""
 
     __tablename__ = "charges"
+    __table_args__ = (
+        CheckConstraint("amount_cents > 0", name="ck_charges_amount_positive"),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     # Business identifier, analogous to a Pix txid. Unique by design.
@@ -54,6 +66,15 @@ class Payment(Base):
     """A received Pix payment, ingested through the (simulated) API."""
 
     __tablename__ = "payments"
+    __table_args__ = (
+        CheckConstraint("amount_cents > 0", name="ck_payments_amount_positive"),
+        # divergence_cents is signed (paid - expected); only its presence
+        # is constrained: matched payments carry exactly 0.
+        CheckConstraint(
+            "status != 'MATCHED' OR divergence_cents = 0",
+            name="ck_payments_matched_zero_divergence",
+        ),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     # Pix end-to-end identifier. Unique: the same Pix cannot be ingested twice
@@ -70,6 +91,9 @@ class Payment(Base):
         Enum(PaymentStatus), default=PaymentStatus.UNMATCHED, index=True
     )
     divergence_cents: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Machine-readable reason for divergent/duplicate outcomes, e.g.
+    # "amount_mismatch", "payer_mismatch", "already_settled".
+    status_reason: Mapped[str | None] = mapped_column(String(64), nullable=True)
     # Idempotency: replaying the same key + same payload returns the original
     # payment; the same key with a different payload is a 409 conflict.
     idempotency_key: Mapped[str] = mapped_column(String(128), unique=True, index=True)
@@ -79,6 +103,6 @@ class Payment(Base):
     )
 
     charge_id: Mapped[int | None] = mapped_column(
-        ForeignKey("charges.id"), nullable=True, index=True
+        ForeignKey("charges.id", ondelete="RESTRICT"), nullable=True, index=True
     )
     charge: Mapped[Charge | None] = relationship(back_populates="payments")

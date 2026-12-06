@@ -17,6 +17,7 @@ from app.schemas import (
     ReconciliationReport,
     ReconciliationRunResult,
 )
+from app.security import require_api_key
 
 router = APIRouter()
 
@@ -37,12 +38,17 @@ def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
-@router.post("/charges", response_model=ChargeOut, status_code=201)
+@router.post(
+    "/charges",
+    response_model=ChargeOut,
+    status_code=201,
+    dependencies=[Depends(require_api_key)],
+)
 def create_charge(payload: ChargeCreate, db: Session = Depends(get_db)):
     return services.create_charge(db, payload)
 
 
-@router.get("/charges", response_model=Page)
+@router.get("/charges", response_model=Page, dependencies=[Depends(require_api_key)])
 def list_charges(
     status: ChargeStatus | None = None,
     payer_reference: str | None = None,
@@ -58,7 +64,11 @@ def list_charges(
     return _page(db, stmt, limit, offset, ChargeOut)
 
 
-@router.get("/charges/{external_id}", response_model=ChargeOut)
+@router.get(
+    "/charges/{external_id}",
+    response_model=ChargeOut,
+    dependencies=[Depends(require_api_key)],
+)
 def get_charge(external_id: str, db: Session = Depends(get_db)):
     charge = db.scalar(select(Charge).where(Charge.external_id == external_id))
     if charge is None:
@@ -66,7 +76,12 @@ def get_charge(external_id: str, db: Session = Depends(get_db)):
     return charge
 
 
-@router.post("/payments", response_model=PaymentOut, status_code=201)
+@router.post(
+    "/payments",
+    response_model=PaymentOut,
+    status_code=201,
+    dependencies=[Depends(require_api_key)],
+)
 def ingest_payment(
     payload: PaymentCreate,
     response: Response,
@@ -80,9 +95,10 @@ def ingest_payment(
     return payment
 
 
-@router.get("/payments", response_model=Page)
+@router.get("/payments", response_model=Page, dependencies=[Depends(require_api_key)])
 def list_payments(
     status: PaymentStatus | None = None,
+    payer_reference: str | None = None,
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
@@ -90,14 +106,29 @@ def list_payments(
     stmt = select(Payment).order_by(Payment.id)
     if status is not None:
         stmt = stmt.where(Payment.status == status)
+    if payer_reference:
+        stmt = stmt.where(Payment.payer_reference == payer_reference)
     return _page(db, stmt, limit, offset, PaymentOut)
 
 
-@router.post("/reconciliation/run", response_model=ReconciliationRunResult)
+@router.post(
+    "/reconciliation/run",
+    response_model=ReconciliationRunResult,
+    dependencies=[Depends(require_api_key)],
+)
 def run_reconciliation(db: Session = Depends(get_db)):
     return services.run_reconciliation(db)
 
 
-@router.get("/reconciliation/report", response_model=ReconciliationReport)
+@router.get(
+    "/reconciliation/report",
+    response_model=ReconciliationReport,
+    dependencies=[Depends(require_api_key)],
+)
 def reconciliation_report(db: Session = Depends(get_db)):
     return services.reconciliation_report(db)
+
+
+@router.get("/metrics", dependencies=[Depends(require_api_key)])
+def metrics(db: Session = Depends(get_db)):
+    return services.metrics(db)

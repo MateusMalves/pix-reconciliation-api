@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -33,6 +33,20 @@ class ChargeCreate(BaseModel):
         return value
 
 
+def _require_utc(value: datetime) -> datetime:
+    """Require a timezone-aware timestamp; normalize to UTC."""
+    if value.tzinfo is None:
+        raise ValueError("timestamp must include a timezone offset")
+    return value.astimezone(UTC)
+
+
+def _as_utc(value: datetime) -> datetime:
+    """Output normalization: SQLite drops tzinfo, stored values are UTC."""
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
+
+
 class ChargeOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -45,6 +59,10 @@ class ChargeOut(BaseModel):
     status: str
     created_at: datetime
 
+    _created_utc = field_validator("created_at", mode="after")(
+        classmethod(lambda cls, v: _as_utc(v))
+    )
+
 
 class PaymentCreate(BaseModel):
     end_to_end_id: str = Field(min_length=8, max_length=64)
@@ -52,6 +70,11 @@ class PaymentCreate(BaseModel):
     payer_reference: str | None = Field(default=None, max_length=120)
     amount_cents: int = Field(gt=0, description="Amount in integer cents (BRL)")
     paid_at: datetime
+
+    @field_validator("paid_at")
+    @classmethod
+    def validate_paid_at(cls, value: datetime) -> datetime:
+        return _require_utc(value)
 
     @field_validator("end_to_end_id")
     @classmethod
@@ -74,8 +97,16 @@ class PaymentOut(BaseModel):
     paid_at: datetime
     status: str
     divergence_cents: int | None
+    status_reason: str | None
     charge_id: int | None
     created_at: datetime
+
+    _paid_utc = field_validator("paid_at", mode="after")(
+        classmethod(lambda cls, v: _as_utc(v))
+    )
+    _created_utc = field_validator("created_at", mode="after")(
+        classmethod(lambda cls, v: _as_utc(v))
+    )
 
 
 class Page(BaseModel):
@@ -95,7 +126,14 @@ class ReconciliationReport(BaseModel):
     payments_by_status: dict[str, StatusTotals]
     expected_cents: int
     matched_cents: int
+    # Backwards-compatible alias of divergent_payment_volume_cents:
+    # total amount (absolute, >= 0) of payments in divergent status.
     divergent_cents: int
+    divergent_payment_volume_cents: int
+    # Signed sum of (paid - expected) over divergent payments.
+    divergent_difference_cents: int
+    # Absolute sum of |paid - expected| over divergent payments.
+    divergent_difference_abs_cents: int
     unmatched_cents: int
     pending_cents: int
     # matched charges / all non-cancelled charges, 0.0-1.0
