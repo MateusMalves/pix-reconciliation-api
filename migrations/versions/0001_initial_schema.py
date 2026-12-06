@@ -9,11 +9,37 @@ from collections.abc import Sequence
 
 import sqlalchemy as sa
 from alembic import op
+from sqlalchemy.dialects import postgresql
 
 revision: str = "0001"
 down_revision: str | Sequence[str] | None = None
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
+
+# PostgreSQL ENUM types are standalone schema objects: dropping the tables
+# does not drop the types, so a downgrade/upgrade cycle must manage them
+# explicitly or the second upgrade fails with DuplicateObject.
+_ENUMS: dict[str, tuple[str, ...]] = {
+    "chargestatus": ("PENDING", "PAID", "DIVERGENT", "CANCELLED"),
+    "paymentstatus": ("MATCHED", "DIVERGENT", "UNMATCHED", "DUPLICATE"),
+}
+
+
+def _enum_column_type(name: str) -> sa.Enum:
+    """Enum type for a column, creating the PG type exactly once.
+
+    On PostgreSQL the type is created up front with checkfirst and the
+    column references it with create_type=False, so create_table never
+    tries to create it again. Other dialects (SQLite) keep the plain
+    VARCHAR + CHECK rendering.
+    """
+    bind = op.get_bind()
+    values = _ENUMS[name]
+    if bind.dialect.name == "postgresql":
+        enum_type = postgresql.ENUM(*values, name=name, create_type=False)
+        enum_type.create(bind, checkfirst=True)
+        return enum_type
+    return sa.Enum(*values, name=name)
 
 
 def upgrade() -> None:
@@ -29,7 +55,7 @@ def upgrade() -> None:
         sa.Column("description", sa.Text(), nullable=True),
         sa.Column(
             "status",
-            sa.Enum("PENDING", "PAID", "DIVERGENT", "CANCELLED", name="chargestatus"),
+            _enum_column_type("chargestatus"),
             nullable=False,
         ),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
@@ -55,9 +81,7 @@ def upgrade() -> None:
         sa.Column("paid_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column(
             "status",
-            sa.Enum(
-                "MATCHED", "DIVERGENT", "UNMATCHED", "DUPLICATE", name="paymentstatus"
-            ),
+            _enum_column_type("paymentstatus"),
             nullable=False,
         ),
         sa.Column("divergence_cents", sa.Integer(), nullable=True),
@@ -113,4 +137,11 @@ def downgrade() -> None:
         batch_op.drop_index(batch_op.f("ix_charges_external_id"))
 
     op.drop_table("charges")
+
+    # Drop the PostgreSQL ENUM types too: they outlive the tables, and a
+    # later upgrade would otherwise fail with DuplicateObject.
+    bind = op.get_bind()
+    if bind.dialect.name == "postgresql":
+        for name in _ENUMS:
+            postgresql.ENUM(name=name).drop(bind, checkfirst=True)
     # ### end Alembic commands ###
